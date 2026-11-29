@@ -302,7 +302,8 @@ pyclipper==1.4.0
     #   booleanoperations
 pycparser==3.0
     # via cffi
-pygit2==1.16.0
+pygit2==1.15.0 ; python_version < "3.13"
+pygit2==1.16.0 ; python_version >= "3.13"
     # via gftools
 pygithub==2.8.1
     # via gftools
