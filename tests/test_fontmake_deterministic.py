@@ -25,7 +25,7 @@ class CompilerPinTest(unittest.TestCase):
         from unittest.mock import patch
         wrong = SimpleNamespace(version='0.0',locate_file=lambda name:name)
         with patch('scripts.fontmake_deterministic.importlib.metadata.distribution',return_value=wrong):
-            with self.assertRaisesRegex(RuntimeError,'Expected fontTools 4.60.1'):
+            with self.assertRaisesRegex(RuntimeError,'Expected fontTools 4.60.2'):
                 converter_info()
 
 

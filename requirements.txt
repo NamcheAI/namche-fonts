@@ -43,7 +43,7 @@ booleanoperations==0.10.0
     #   afdko
     #   fontparts
     #   ufo2ft
-brotli==1.2.0
+brotli==1.2.1
     # via
     #   fonttools
     #   gftools
@@ -104,7 +104,7 @@ exceptiongroup==1.3.1
     #   trio-websocket
 ffmpeg-python==0.2.0
     # via gftools
-filelock==3.20.3
+filelock==4.2.1
     # via youseedee
 font-v==2.1.0
     # via gftools
@@ -128,7 +128,7 @@ fontparts==0.13.4
     # via ufoprocessor
 fontpens==0.2.4
     # via defcon
-fonttools[lxml,ufo,unicode,woff]==4.60.1
+fonttools[lxml,ufo,unicode,woff]==4.60.2
     # via
     #   afdko
     #   axisregistry
@@ -246,6 +246,7 @@ numpy==2.2.6
     # via
     #   blackrenderer
     #   drawbot-skia
+    #   shapely
     #   skia-python
 openstep-plist==0.5.1
     # via
@@ -273,7 +274,7 @@ packaging==26.0
     #   trio-typing
 picosvg==0.22.3
     # via nanoemoji
-pillow==12.3.0
+pillow==13.0.0
     # via
     #   diffenator2
     #   gftools
@@ -301,13 +302,14 @@ pyclipper==1.4.0
     #   booleanoperations
 pycparser==3.0
     # via cffi
-pygit2==1.15.0
+pygit2==1.15.0 ; python_version < "3.13"
+pygit2==1.16.0 ; python_version >= "3.13"
     # via gftools
 pygithub==2.8.1
     # via gftools
 pygments==2.20.0
     # via rich
-pyjwt[crypto]==2.14.0
+pyjwt[crypto]==2.15.0
     # via pygithub
 pynacl==1.6.2
     # via pygithub
@@ -349,6 +351,8 @@ selenium==4.40.0
     # via diffenator2
 sh==2.4.0
     # via -r requirements.in
+shapely==2.1.2
+    # via -r requirements.in
 shaperglot==1.2.0
     # via fontbakery
 six==1.17.0
@@ -370,7 +374,7 @@ sniffio==1.3.1
     # via trio
 sortedcontainers==2.4.0
     # via trio
-soupsieve==2.9
+soupsieve==4.0.0
     # via beautifulsoup4
 sre-yield==1.2
     # via stringbrewer
@@ -453,7 +457,7 @@ uharfbuzz==0.53.3
     #   drawbot-skia
     #   fontbakery
     #   vharfbuzz
-unicodedata2==15.1.0
+unicodedata2==17.0.0
     # via
     #   diffenator2
     #   drawbot-skia
@@ -462,7 +466,7 @@ unicodedata2==15.1.0
     #   glyphsets
 unidecode==1.4.0
     # via gftools
-urllib3[socks]==2.7.0
+urllib3[socks]==2.8.0
     # via
     #   pygithub
     #   requests
@@ -491,6 +495,3 @@ zopfli==0.4.0
 # The following packages are considered to be unsafe in a requirements file:
 # pip
 # setuptools
-
-# Independent double-precision geometry checks for compiled Sans outlines.
-shapely==2.1.2

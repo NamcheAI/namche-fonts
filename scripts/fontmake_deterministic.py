@@ -20,7 +20,7 @@ import shlex
 import sys
 import tempfile
 
-FONTTOOLS_VERSION = '4.60.1'
+FONTTOOLS_VERSION = '4.60.2'
 CU2QU_SOURCE_SHA256 = 'e8b4ded5923e8f15bccbbf6cfd41636e4785a0595e21e9132e6da3004faea864'
 
 
