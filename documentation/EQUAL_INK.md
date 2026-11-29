@@ -151,7 +151,7 @@ master's filled geometry. Regression cases cover italic a between masters,
 italic sterling, upright superscript zero, and the bold italic ordinal static.
 
 Both static and variable compilation explicitly select the Python cu2qu
-implementation shipped with pinned fontTools 4.60.1. Its compiled extension can
+implementation shipped with pinned fontTools 4.60.2. Its compiled extension can
 differ by one floating-point ULP between macOS ARM and Linux; rounding a control
 point near a half unit then changes an integer outline by one unit. The scoped
 `fontmake_deterministic.py` entry point avoids that platform-dependent conversion
