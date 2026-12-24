@@ -2,7 +2,7 @@ name: CI
 
 # Pull requests build and check whatever they change. The ruleset only merges a
 # branch that is up to date and green, so a commit on main has the exact tree
-# its pull request tested: main packages the committed fonts and releases them.
+# its pull request tested: main only packages the committed fonts and releases.
 # Once a week, and on demand, everything is rebuilt from the sources.
 on:
   workflow_dispatch:
@@ -26,6 +26,7 @@ concurrency:
 jobs:
   changes:
     name: Detect affected families
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       fonts: ${{ steps.changes.outputs.fonts }}
@@ -489,7 +490,7 @@ jobs:
 
   required:
     name: Build and test
-    if: always()
+    if: always() && (github.event_name != 'push' || github.ref != 'refs/heads/main')
     needs:
       - changes
       - validate
@@ -598,10 +599,7 @@ jobs:
 
   release-npm:
     name: Release packages
-    needs: [required, package]
-    # Jobs that a commit does not need are skipped; without !cancelled() GitHub
-    # would skip everything behind them as well.
-    if: ${{ !cancelled() && needs.required.result == 'success' && needs.package.result == 'success' }}
+    needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -665,7 +663,7 @@ jobs:
     # Changesets creates release tags with GITHUB_TOKEN, which cannot trigger
     # another workflow run. Follow the publish result from the main run instead.
     needs: release-npm
-    if: ${{ !cancelled() && needs.release-npm.result == 'success' && needs.release-npm.outputs.published == 'true' }}
+    if: needs.release-npm.outputs.published == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: production
