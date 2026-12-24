@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 import json
 import math
@@ -636,6 +637,55 @@ def _static_path(root: Path, style: str, weight: int, extension: str = "ttf") ->
     return root / extension / f"NamcheShadowSans-{WEIGHT_STYLES[weight][STYLE_INDEX[style]]}.{extension}"
 
 
+def _comparisons(baseline_dir: Path, candidate_dir: Path, weights, include_otf_statics: bool):
+    """List every font pair to compare; refuse to start if a font is missing."""
+    result = []
+    for style, vf_filename in VF_FILENAMES.items():
+        baseline_vf = baseline_dir / "variable" / vf_filename
+        candidate_vf = candidate_dir / "variable" / vf_filename
+        if not baseline_vf.is_file() or not candidate_vf.is_file():
+            raise FileNotFoundError(f"missing matching variable font: {baseline_vf} or {candidate_vf}")
+        for weight in weights:
+            result.append((baseline_vf, candidate_vf, style, weight, 'variable'))
+            if weight not in WEIGHT_STYLES:
+                continue
+            for extension in ('ttf', 'otf') if include_otf_statics else ('ttf',):
+                baseline_static = _static_path(baseline_dir, style, weight, extension)
+                candidate_static = _static_path(candidate_dir, style, weight, extension)
+                if not candidate_static.is_file():
+                    raise FileNotFoundError(f"missing candidate static {extension.upper()}: {candidate_static}")
+                if not baseline_static.is_file():
+                    raise FileNotFoundError(f'missing clean static {extension.upper()} baseline: {baseline_static}')
+                result.append((baseline_static, candidate_static, style, weight,
+                               'static' if extension == 'ttf' else 'static-otf'))
+    return result
+
+
+def _run_comparison(task):
+    comparison, options = task
+    variable = comparison[4] == 'variable'
+    return _compare_pair(*comparison, baseline_variable=variable, candidate_variable=variable, **options)
+
+
+def _collect(comparisons, results):
+    rows: list[dict] = []
+    failures: list[str] = []
+    labels = {'variable': 'variable', 'static': 'static TTF', 'static-otf': 'static OTF'}
+    for (_, _, style, weight, source), (found, errors) in zip(comparisons, results, strict=True):
+        print(f'Checked {style} {labels[source]} wght={weight}: '
+              f'{len(found)} glyphs, {len(errors)} findings', flush=True)
+        rows.extend(found)
+        failures.extend(errors)
+    return rows, failures
+
+
+def _shard(value: str) -> tuple[int, int]:
+    index, _, count = value.partition('/')
+    if not (index.isdigit() and count.isdigit() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError('expected INDEX/COUNT, for example 1/4')
+    return int(index), int(count)
+
+
 def validate(
     baseline_dir: Path,
     candidate_dir: Path,
@@ -647,10 +697,10 @@ def validate(
     flatten_tolerance: float = DEFAULT_FLATTEN_TOLERANCE,
     include_unencoded_variable: bool = False,
     include_otf_statics: bool = False,
+    jobs: int = 1,
+    shard: tuple[int, int] = (1, 1),
 ) -> dict:
     """Compare VFs and named TTF statics, plus OTF statics when requested."""
-    rows: list[dict] = []
-    failures: list[str] = []
     weights = tuple(weights)
     if not math.isfinite(max_outline_loss_distance) or max_outline_loss_distance < 0:
         raise ValueError("max_outline_loss_distance must be finite and nonnegative")
@@ -662,44 +712,27 @@ def validate(
     if invalid:
         raise ValueError(f"weights must be within 100..900: {invalid}")
 
-    for style, vf_filename in VF_FILENAMES.items():
-        baseline_vf = baseline_dir / "variable" / vf_filename
-        candidate_vf = candidate_dir / "variable" / vf_filename
-        if not baseline_vf.is_file() or not candidate_vf.is_file():
-            raise FileNotFoundError(f"missing matching variable font: {baseline_vf} or {candidate_vf}")
-        for weight in weights:
-            found, errors = _compare_pair(
-                baseline_vf, candidate_vf, style, weight, "variable",
-                max_ink_loss, minimum_counter_area_ratio,
-                max_outline_loss_distance,
-                geometry_backend=geometry_backend, flatten_tolerance=flatten_tolerance,
-                include_unencoded=include_unencoded_variable,
-            )
-            print(f'Checked {style} variable wght={weight}: {len(found)} glyphs, {len(errors)} findings', flush=True)
-            rows.extend(found)
-            failures.extend(errors)
-
-            if weight in WEIGHT_STYLES:
-                for extension in ('ttf', 'otf') if include_otf_statics else ('ttf',):
-                    baseline_static = _static_path(baseline_dir, style, weight, extension)
-                    candidate_static = _static_path(candidate_dir, style, weight, extension)
-                    if not candidate_static.is_file():
-                        raise FileNotFoundError(f"missing candidate static {extension.upper()}: {candidate_static}")
-                    if not baseline_static.is_file():
-                        raise FileNotFoundError(f'missing clean static {extension.upper()} baseline: {baseline_static}')
-                    found, errors = _compare_pair(
-                        baseline_static, candidate_static, style, weight,
-                        'static' if extension == 'ttf' else 'static-otf',
-                        max_ink_loss, minimum_counter_area_ratio,
-                        max_outline_loss_distance,
-                        baseline_variable=False,
-                        candidate_variable=False,
-                        geometry_backend=geometry_backend, flatten_tolerance=flatten_tolerance,
-                    )
-                    print(f'Checked {style} static {extension.upper()} wght={weight}: '
-                          f'{len(found)} glyphs, {len(errors)} findings', flush=True)
-                    rows.extend(found)
-                    failures.extend(errors)
+    comparisons = _comparisons(baseline_dir, candidate_dir, weights, include_otf_statics)
+    comparisons = comparisons[shard[0] - 1::shard[1]]
+    options = dict(
+        max_ink_loss=max_ink_loss,
+        minimum_counter_area_ratio=minimum_counter_area_ratio,
+        max_outline_loss_distance=max_outline_loss_distance,
+        geometry_backend=geometry_backend, flatten_tolerance=flatten_tolerance,
+    )
+    tasks = [
+        (comparison, dict(options, include_unencoded=include_unencoded_variable
+                          and comparison[4] == 'variable'))
+        for comparison in comparisons
+    ]
+    # Each comparison reads its own two fonts, so they are independent. map()
+    # keeps the report in the same order for every number of jobs.
+    if jobs > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(min(jobs, len(tasks))) as pool:
+            results = pool.map(_run_comparison, tasks)
+            rows, failures = _collect(comparisons, results)
+    else:
+        rows, failures = _collect(comparisons, map(_run_comparison, tasks))
 
     if geometry_backend == 'geos':
         import shapely
@@ -713,6 +746,7 @@ def validate(
         "baseline_dir": str(baseline_dir),
         "candidate_dir": str(candidate_dir),
         "weights": list(weights),
+        "shard": f"{shard[0]}/{shard[1]}",
         "geometry_backend": geometry_backend,
         "flattening_tolerance_font_units": flatten_tolerance if geometry_backend == 'geos' else 0.0,
         "counter_noise_area_square_units": COUNTER_NOISE_AREA if geometry_backend == 'geos' else 0.0,
@@ -757,6 +791,9 @@ def main(argv: list[str] | None = None) -> int:
                         help='also check every retained VF component, alternate and ligature by glyph name')
     parser.add_argument('--include-otf-statics', action='store_true',
                         help='also compare named static OTFs against matching clean OTF baselines')
+    parser.add_argument('--jobs', type=int, default=1, help='compare this many font pairs at once')
+    parser.add_argument('--shard', type=_shard, default=(1, 1), metavar='INDEX/COUNT',
+                        help='check only this part of the font pairs, for example 1/4')
     args = parser.parse_args(argv)
     if args.max_ink_loss < 0:
         parser.error("--max-ink-loss must be nonnegative")
@@ -771,6 +808,7 @@ def main(argv: list[str] | None = None) -> int:
             args.weights, args.max_ink_loss, args.minimum_counter_area_ratio,
             args.max_outline_loss_distance, args.geometry_backend, args.flatten_tolerance,
             args.include_unencoded_variable, args.include_otf_statics,
+            args.jobs, args.shard,
         )
     except Exception as error:
         report = {

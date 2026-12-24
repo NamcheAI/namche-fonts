@@ -17,6 +17,24 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 
+def keep_glyphs(package, names):
+    """Reduce a package copy to a few glyphs, so a complete bake stays quick."""
+    for path in (package/'glyphs').glob('*.glyph'):
+        if openstep_plist.loads(path.read_text())['glyphname'] not in names:
+            path.unlink()
+    order = package/'order.plist'
+    kept = [name for name in openstep_plist.loads(order.read_text()) if name in names]
+    if set(kept) != names:
+        raise ValueError(f'glyphs missing from {package}: {sorted(names-set(kept))}')
+    order.write_text(openstep_plist.dumps(kept))
+    # The layout rules name glyphs that are gone now.
+    fontinfo = package/'fontinfo.plist'
+    data = openstep_plist.loads(fontinfo.read_text(), use_numbers=True)
+    for key in ('classes', 'featurePrefixes', 'features', 'kerningLTR', 'kerningRTL', 'kerningVertical'):
+        data.pop(key, None)
+    fontinfo.write_text(openstep_plist.dumps(data, sort_keys=False))
+
+
 def clean_model(suffix):
     """Exercise the real UFO interpolation model with pinned unrounded inputs."""
     records = json.loads(build.BASE.read_text())['styles'][suffix or 'Upright']
@@ -160,7 +178,9 @@ class EqualInkSourceTest(unittest.TestCase):
             source = root/'source'
             source.mkdir()
             for suffix in ('', '-Italic'):
-                shutil.copytree(build.package(suffix), source/f'NamcheShadowSans{suffix}.glyphspackage')
+                package = source/f'NamcheShadowSans{suffix}.glyphspackage'
+                shutil.copytree(build.package(suffix), package)
+                keep_glyphs(package, {'I', 'bullet', 'period', 'period.ss08'})
 
             # Recreate the original source precision that exposed the issue:
             # 1.7494 and 1.5899 interpolate to values whose rounded package

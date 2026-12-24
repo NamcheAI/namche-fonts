@@ -6,7 +6,10 @@ The maintained Glyphs packages supply naming, metrics, components and layout.
 """
 from __future__ import annotations
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import copy
+from itertools import repeat
+from multiprocessing import get_context
 import uuid
 import math
 import json
@@ -206,97 +209,104 @@ def add_intermediate_masters(font):
 
 
 def prepare(output, clean=False, only=None):
-    data = json.loads(BASE.read_text())
-    report = {}
-    for suffix in ('', '-Italic'):
-        font = GSFont(package(suffix))
-        records = data['styles'][suffix or 'Upright']
-        original_ids = set(records['I']['masters'])
-        # A checked-in generated package already contains intermediate masters.
-        # Always rebuild them from the pinned original clean master model.
-        font.masters = [m for m in font.masters if m.id in original_ids]
-        for glyph in font.glyphs:
-            record = records[glyph.name]['masters']
-            glyph.layers = [l for l in glyph.layers if l.layerId in record]
-            for mid, paths in record.items():
-                set_paths(glyph.layers[mid], paths)
-            for layer in glyph.layers:
-                layer._background = None
-        add_intermediate_masters(font)
-        ids = [m.id for m in font.masters]
-        stems = []
-        for mid in ids:
-            points = contours(font.glyphs['I'].layers[mid])[0]
-            ys = {}
-            for x,y,t in points: ys.setdefault(y, []).append(x)
-            stems.append(min(max(xs)-min(xs) for xs in ys.values() if len(xs)>1))
-        style_report = {}
-        static_layers = {}
-        for glyph in font.glyphs:
-            layers = [glyph.layers[mid] for mid in ids] + [l for l in glyph.layers if 'coordinates' in l.attributes]
-            glyph_ids = [l.layerId for l in layers]
-            glyph_stems = [stems[ids.index(mid)] if mid in ids else stems[-1] for mid in glyph_ids]
-            paths = [contours(l) for l in layers]
-            if not clean and any(paths) and (only is None or glyph.name in only):
-                upper = any(unicodedata.category(chr(int(cp,16))) in ('Lu','Nd') for cp in glyph.unicodes)
-                if not glyph.unicodes:
-                    base = font.glyphs[glyph.name.split('.')[0]]
-                    upper = bool(base and any(unicodedata.category(chr(int(cp,16))) in ('Lu','Nd') for cp in base.unicodes))
-                base_name = glyph.name.split('.')[0]
-                small_figure = SMALL_FIGURES.get(glyph.name)
-                # Small fours share the heavy-counter treatment in both slopes.
-                ease_counter = small_figure == 'four' or (suffix, base_name) in {('-Italic', 'A'), ('', 'four')}
-                weights = [m.axes[0] for m in font.masters] + [
-                    float(l.attributes['coordinates'][0]) for l in layers[len(ids):]]
-                counter_scales = ([1.0 - 0.5 * max(0.0, (w - 500) / 400) for w in weights]
-                                  if ease_counter else None)
-                try:
-                    radii = [r90_for_stem(s, upper, small_figure=small_figure is not None) for s in glyph_stems]
-                    notch = None
-                    if glyph.name == 'a':
-                        if suffix:
-                            paths, notch = round_italic_a_notch(paths, radii, weights)
-                        else:
-                            paths, notch = round_upright_a_notch(paths, radii, weights)
-                    elif glyph.name == 'y':
-                        paths, notch = round_y_junction(paths, radii, weights, bool(suffix))
-                    guard = LOCAL_GUARDS.get((suffix or 'Upright', glyph.name))
-                    projection = [] if guard else None
-                    paths, joins = round_compatible_contours(paths, radii,
-                        semantic_b_waist=bool(suffix and glyph.name == 'B'),
-                        soft_spurs=base_name in ('g', 'thorn'),
-                        spur_floors=[spur_floor_at(w) for w in weights] if base_name in LIGHTER_SPURS else None,
-                        counter_scales=counter_scales,
-                        local_guard=guard, static_projection=projection)
-                    if guard:
-                        static_layers[glyph.name] = dict(zip(glyph_ids, projection, strict=True))
-                    if notch:
-                        joins.append(notch)
-                except ValueError as exc:
-                    raise ValueError(f'{suffix or "Upright"}/{glyph.name}: {exc}') from exc
-                style_report[glyph.name] = joins
-            for mid,p in zip(glyph_ids,paths): set_paths(glyph.layers[mid],p)
-        # Glyphs' legacy variable export record is parsed as a duplicate
-        # Regular static by glyphsLib; keep only the nine single-axis instances.
-        font.instances = [i for i in font.instances if len(i.axes) == len(font.axes)]
-        for instance in font.instances:
-            for p in list(instance.customParameters):
-                if p.name == 'Filter' and 'RoundCorner' in str(p.value):
-                    del instance.customParameters[p.name]
-        target=output/f'NamcheShadowSans{suffix}.glyphspackage'
-        save_package(font, target, package(suffix))
-        if not clean:
-            # The public statics sit on solved masters. Overlap removal after
-            # quantizing VF guards can leave tiny backtracking edges in the 8.
-            # Project the exact same arcs without interpolation-only geometry.
-            for name, layer_paths in static_layers.items():
-                for mid, paths in layer_paths.items():
-                    set_paths(font.glyphs[name].layers[mid], paths)
-            static_package = output/'static-sources'/target.name
-            static_package.parent.mkdir(exist_ok=True)
-            save_package(font, static_package, package(suffix))
-        report[suffix or 'Upright']={'stems':stems,'glyphs':style_report}
+    # Upright and italic share nothing but the pinned input file, so each style
+    # gets its own process. fork keeps patched module state for the tests.
+    suffixes = ('', '-Italic')
+    with ProcessPoolExecutor(len(suffixes), mp_context=get_context('fork')) as pool:
+        styles = pool.map(_prepare_style, repeat(output), suffixes, repeat(clean), repeat(only))
+        report = {suffix or 'Upright': style for suffix, style in zip(suffixes, styles, strict=True)}
     (output/'corner-report.json').write_text(json.dumps(report,indent=2)+'\n')
+
+
+def _prepare_style(output, suffix, clean, only):
+    data = json.loads(BASE.read_text())
+    font = GSFont(package(suffix))
+    records = data['styles'][suffix or 'Upright']
+    original_ids = set(records['I']['masters'])
+    # A checked-in generated package already contains intermediate masters.
+    # Always rebuild them from the pinned original clean master model.
+    font.masters = [m for m in font.masters if m.id in original_ids]
+    for glyph in font.glyphs:
+        record = records[glyph.name]['masters']
+        glyph.layers = [l for l in glyph.layers if l.layerId in record]
+        for mid, paths in record.items():
+            set_paths(glyph.layers[mid], paths)
+        for layer in glyph.layers:
+            layer._background = None
+    add_intermediate_masters(font)
+    ids = [m.id for m in font.masters]
+    stems = []
+    for mid in ids:
+        points = contours(font.glyphs['I'].layers[mid])[0]
+        ys = {}
+        for x,y,t in points: ys.setdefault(y, []).append(x)
+        stems.append(min(max(xs)-min(xs) for xs in ys.values() if len(xs)>1))
+    style_report = {}
+    static_layers = {}
+    for glyph in font.glyphs:
+        layers = [glyph.layers[mid] for mid in ids] + [l for l in glyph.layers if 'coordinates' in l.attributes]
+        glyph_ids = [l.layerId for l in layers]
+        glyph_stems = [stems[ids.index(mid)] if mid in ids else stems[-1] for mid in glyph_ids]
+        paths = [contours(l) for l in layers]
+        if not clean and any(paths) and (only is None or glyph.name in only):
+            upper = any(unicodedata.category(chr(int(cp,16))) in ('Lu','Nd') for cp in glyph.unicodes)
+            if not glyph.unicodes:
+                base = font.glyphs[glyph.name.split('.')[0]]
+                upper = bool(base and any(unicodedata.category(chr(int(cp,16))) in ('Lu','Nd') for cp in base.unicodes))
+            base_name = glyph.name.split('.')[0]
+            small_figure = SMALL_FIGURES.get(glyph.name)
+            # Small fours share the heavy-counter treatment in both slopes.
+            ease_counter = small_figure == 'four' or (suffix, base_name) in {('-Italic', 'A'), ('', 'four')}
+            weights = [m.axes[0] for m in font.masters] + [
+                float(l.attributes['coordinates'][0]) for l in layers[len(ids):]]
+            counter_scales = ([1.0 - 0.5 * max(0.0, (w - 500) / 400) for w in weights]
+                              if ease_counter else None)
+            try:
+                radii = [r90_for_stem(s, upper, small_figure=small_figure is not None) for s in glyph_stems]
+                notch = None
+                if glyph.name == 'a':
+                    if suffix:
+                        paths, notch = round_italic_a_notch(paths, radii, weights)
+                    else:
+                        paths, notch = round_upright_a_notch(paths, radii, weights)
+                elif glyph.name == 'y':
+                    paths, notch = round_y_junction(paths, radii, weights, bool(suffix))
+                guard = LOCAL_GUARDS.get((suffix or 'Upright', glyph.name))
+                projection = [] if guard else None
+                paths, joins = round_compatible_contours(paths, radii,
+                    semantic_b_waist=bool(suffix and glyph.name == 'B'),
+                    soft_spurs=base_name in ('g', 'thorn'),
+                    spur_floors=[spur_floor_at(w) for w in weights] if base_name in LIGHTER_SPURS else None,
+                    counter_scales=counter_scales,
+                    local_guard=guard, static_projection=projection)
+                if guard:
+                    static_layers[glyph.name] = dict(zip(glyph_ids, projection, strict=True))
+                if notch:
+                    joins.append(notch)
+            except ValueError as exc:
+                raise ValueError(f'{suffix or "Upright"}/{glyph.name}: {exc}') from exc
+            style_report[glyph.name] = joins
+        for mid,p in zip(glyph_ids,paths): set_paths(glyph.layers[mid],p)
+    # Glyphs' legacy variable export record is parsed as a duplicate
+    # Regular static by glyphsLib; keep only the nine single-axis instances.
+    font.instances = [i for i in font.instances if len(i.axes) == len(font.axes)]
+    for instance in font.instances:
+        for p in list(instance.customParameters):
+            if p.name == 'Filter' and 'RoundCorner' in str(p.value):
+                del instance.customParameters[p.name]
+    target=output/f'NamcheShadowSans{suffix}.glyphspackage'
+    save_package(font, target, package(suffix))
+    if not clean:
+        # The public statics sit on solved masters. Overlap removal after
+        # quantizing VF guards can leave tiny backtracking edges in the 8.
+        # Project the exact same arcs without interpolation-only geometry.
+        for name, layer_paths in static_layers.items():
+            for mid, paths in layer_paths.items():
+                set_paths(font.glyphs[name].layers[mid], paths)
+        static_package = output/'static-sources'/target.name
+        static_package.parent.mkdir(exist_ok=True)
+        save_package(font, static_package, package(suffix))
+    return {'stems':stems,'glyphs':style_report}
 
 
 def compile_fonts(output, clean=False):

@@ -191,7 +191,7 @@ test: build.stamp fontspector-release check-language-shaping check-namche-shape 
 	check-mono-hmetrics check-sans-counters
 
 test-scripts: venv subset-webfonts
-	. venv/bin/activate; python3 -m unittest discover -s tests -p 'test_*.py'
+	. venv/bin/activate; python3 scripts/run_tests.py
 
 fontspector: build.stamp fontspector-release
 
@@ -244,6 +244,11 @@ check-sans-counters: venv
 	. venv/bin/activate; python3 scripts/check_sans_counters.py
 
 proof: venv build.stamp
+	$(MAKE) proof-committed
+
+# Proofs of the fonts/ tree as it is, without building it first.
+.PHONY: proof-committed
+proof-committed: venv
 	TOCHECK=$$(find fonts/NamcheShadowSans/variable -type f 2>/dev/null); if [ -z "$$TOCHECK" ]; then TOCHECK=$$(find fonts/NamcheShadowSans/ttf -type f 2>/dev/null); fi ; . venv/bin/activate; mkdir -p out/ out/proof; diffenator2 proof $$TOCHECK -o out/proof
 
 images: venv build.stamp

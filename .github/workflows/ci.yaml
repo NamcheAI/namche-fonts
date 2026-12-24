@@ -1,7 +1,13 @@
 name: CI
 
+# Pull requests build and check whatever they change. The ruleset only merges a
+# branch that is up to date and green, so a commit on main has the exact tree
+# its pull request tested: main packages the committed fonts and releases them.
+# Once a week, and on demand, everything is rebuilt from the sources.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
   pull_request:
   push:
     branches:
@@ -14,7 +20,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -22,6 +28,7 @@ jobs:
     name: Detect affected families
     runs-on: ubuntu-latest
     outputs:
+      fonts: ${{ steps.changes.outputs.fonts }}
       sans_qa: ${{ steps.changes.outputs.sans_qa }}
       mono_qa: ${{ steps.changes.outputs.mono_qa }}
       shape_qa: ${{ steps.changes.outputs.shape_qa }}
@@ -44,12 +51,24 @@ jobs:
               names = files.map((file) => file.filename);
             }
 
-            const full = context.eventName !== 'pull_request';
+            const full = !['pull_request', 'push'].includes(context.eventName) ||
+              context.ref.startsWith('refs/tags/');
             const changed = (...patterns) => names.some((name) =>
               patterns.some((pattern) =>
                 pattern.endsWith('/') ? name.startsWith(pattern) : name === pattern
               )
             );
+
+            // Files that cannot change a font, a build script or a font test.
+            // Everything not listed here runs the complete test suite.
+            const light = (name) =>
+              /^[^/]+\.(md|txt)$/.test(name) && !/^(requirements|OFL)/.test(name) ||
+              /^documentation\/.*\.(md|css)$/.test(name) ||
+              /^packages\/next\/([^/]+\.(css|md|json|yaml)|\.changeset\/.*)$/.test(name) ||
+              name.startsWith('.github/') ||
+              ['scripts/index.html', 'scripts/add_site_footer.py',
+                'tests/test_site_footer.py', 'tests/test_changesets_workflow.py'].includes(name);
+            const fonts = full || names.some((name) => !light(name));
 
             const sharedQa = changed(
               'Makefile',
@@ -132,6 +151,7 @@ jobs:
             );
 
             for (const [key, value] of Object.entries({
+              fonts,
               sans_qa: sansQa,
               mono_qa: monoQa,
               shape_qa: shapeQa,
@@ -174,7 +194,14 @@ jobs:
         run: make subset-webfonts PYTHON=python
 
       - name: Test validation scripts
-        run: python -m unittest discover -s tests -p 'test_*.py'
+        if: needs.changes.outputs.fonts == 'true'
+        run: python scripts/run_tests.py
+
+      - name: Test workflow, CSS and site scripts
+        if: needs.changes.outputs.fonts != 'true'
+        run: |
+          python scripts/run_tests.py -p 'test_c*s*.py'
+          python scripts/run_tests.py -p 'test_site_footer.py'
 
       - name: Check source copies
         run: python scripts/check_source_copies.py
@@ -203,21 +230,18 @@ jobs:
           python scripts/rename_font_metadata.py --check fonts
           python scripts/rename_font_metadata.py --check packages/next/dist/fonts
 
-      - name: Check Sans variable release
-        run: python scripts/check_sans_variable.py
-
-      - name: Check Sans counters
-        run: python scripts/check_sans_counters.py
-
-      - name: Check Mono horizontal metrics
-        run: python scripts/check_mono_hmetrics.py
-
-      - name: Check Namche Shape release invariants
-        run: python scripts/check_namche_shape.py
+      - name: Check Sans, Mono and Namche Shape release invariants
+        if: needs.changes.outputs.fonts == 'true'
+        run: |
+          python scripts/check_sans_variable.py & sans=$!
+          python scripts/check_sans_counters.py & counters=$!
+          python scripts/check_mono_hmetrics.py & mono=$!
+          python scripts/check_namche_shape.py & shape=$!
+          wait $sans; wait $counters; wait $mono; wait $shape
 
       - name: Set up Fontspector
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name != 'push' &&
           (needs.changes.outputs.sans_qa == 'true' ||
           needs.changes.outputs.mono_qa == 'true' ||
           needs.changes.outputs.shape_qa == 'true')
@@ -227,38 +251,38 @@ jobs:
 
       - name: Run Sans Fontspector baseline
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name != 'push' &&
           needs.changes.outputs.sans_qa == 'true'
         run: make fontspector-sans
 
       - name: Check Sans language shaping
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name != 'push' &&
           needs.changes.outputs.sans_qa == 'true'
         run: make check-language-shaping-sans
 
       - name: Run Mono Fontspector baseline
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name != 'push' &&
           needs.changes.outputs.mono_qa == 'true'
         run: make fontspector-mono
 
       - name: Check Mono language shaping
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name != 'push' &&
           needs.changes.outputs.mono_qa == 'true'
         run: make check-language-shaping-mono
 
       - name: Run Namche Shape Fontspector baseline
         if: >-
-          github.event_name == 'pull_request' &&
+          github.event_name != 'push' &&
           needs.changes.outputs.shape_qa == 'true'
         run: make fontspector-shape
 
   rebuild-mono:
     name: Rebuild changed Mono source
     if: >-
-      github.event_name == 'pull_request' &&
+      github.event_name != 'push' &&
       needs.changes.outputs.mono_build == 'true'
     needs: changes
     runs-on: ubuntu-latest
@@ -292,7 +316,7 @@ jobs:
   rebuild-shape:
     name: Rebuild changed Namche Shape source
     if: >-
-      github.event_name == 'pull_request' &&
+      github.event_name != 'push' &&
       needs.changes.outputs.shape_build == 'true'
     needs: changes
     runs-on: ubuntu-latest
@@ -331,7 +355,14 @@ jobs:
     needs: changes
     if: needs.changes.outputs.sans_qa == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        include:
+          - build: release
+            command: make check-sans-equal-ink PYTHON=python
+          - build: clean
+            command: python scripts/build_sans_equal_ink.py --clean --output out/equal-ink-clean
     steps:
       - uses: actions/checkout@v7
         with:
@@ -346,12 +377,48 @@ jobs:
           sudo apt-get update
           sudo apt-get install libcairo2-dev pkg-config python3-dev
           python -m pip install -r requirements.txt
-      - name: Test pinned deterministic compiler
-        run: python -m unittest discover -s tests -p 'test_fontmake_deterministic.py'
-      - name: Verify every compiled Sans binary
-        run: make check-sans-equal-ink PYTHON=python
-      - name: Build unrounded geometry baseline
-        run: python scripts/build_sans_equal_ink.py --clean --output out/equal-ink-clean
+      # release: every compiled Sans binary equals the committed one.
+      # clean: the same outlines without rounding, the baseline for the ink check.
+      - name: Build ${{ matrix.build }} Sans
+        run: ${{ matrix.command }}
+      - name: Upload source and geometry diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: namche-shadow-equal-ink-${{ matrix.build }}
+          path: |
+            out/equal-ink-check/corner-report.json
+            out/equal-ink-check/finalized/
+            out/equal-ink-check/NamcheShadowSans.glyphspackage/
+            out/equal-ink-check/NamcheShadowSans-Italic.glyphspackage/
+            out/equal-ink-check/release-differences.json
+            out/equal-ink-clean/fonts/
+          if-no-files-found: error
+
+  check-sans-ink:
+    name: Check Sans ink and counters
+    needs: rebuild-sans-recipe
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-checks.txt
+      - name: Install check dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-checks.txt
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: namche-shadow-equal-ink-@(release|clean)
+          merge-multiple: true
+          path: out
       - name: Check compiled ink and counters between design masters
         run: >-
           python scripts/check_equal_ink.py
@@ -360,23 +427,20 @@ jobs:
           --weights 100 125 150 175 200 225 250 275 300 325 350 375 400 425 450 475 500 525 550 575 600 625 650 675 700 725 750 775 800 825 850 875 900
           --max-outline-loss-distance 2
           --include-unencoded-variable --include-otf-statics
-          --output out/equal-ink-measurements.json
-      - name: Upload complete source and geometry diagnostics
+          --shard ${{ matrix.shard }}/${{ strategy.job-total }} --jobs "$(nproc)"
+          --output out/equal-ink-measurements-${{ matrix.shard }}.json
+      - name: Upload measurements
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: namche-shadow-equal-ink-qa
-          path: |
-            out/equal-ink-check/corner-report.json
-            out/equal-ink-check/finalized/
-            out/equal-ink-check/NamcheShadowSans.glyphspackage/
-            out/equal-ink-check/NamcheShadowSans-Italic.glyphspackage/
-            out/equal-ink-check/release-differences.json
-            out/equal-ink-measurements.json
+          name: namche-shadow-equal-ink-measurements-${{ matrix.shard }}
+          path: out/equal-ink-measurements-${{ matrix.shard }}.json
           if-no-files-found: error
 
   rebuild-sans-open:
     name: Rebuild Sans and Google Fonts packages
+    needs: changes
+    if: needs.changes.outputs.fonts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -391,11 +455,13 @@ jobs:
       - name: Install pinned open build tools
         run: python -m pip install -r requirements-open-build.txt
       - name: Test release and source corruption guards
-        run: python -m unittest discover -s tests/open_build
-      - name: Verify repeated builds and exact published bytes
-        run: make check-sans-open PYTHON=python
-      - name: Build both reproducible submission archives
-        run: make build-googlefonts PYTHON=python
+        run: python scripts/run_tests.py -s tests/open_build
+      # Independent builds: exact published bytes, and both submission archives.
+      - name: Verify repeated builds and build the submission archives
+        run: |
+          make check-sans-open PYTHON=python & sans=$!
+          make build-googlefonts PYTHON=python & googlefonts=$!
+          wait $sans; wait $googlefonts
       - name: Shape Google Fonts language samples in release and candidate VFs
         run: python scripts/check_sans_language_samples.py fonts/NamcheShadowSans/variable/*.ttf out/googlefonts/ofl/namcheshadow/*.ttf
       - name: Validate actual candidate links and attribution
@@ -425,56 +491,62 @@ jobs:
     name: Build and test
     if: always()
     needs:
+      - changes
       - validate
       - rebuild-mono
       - rebuild-shape
       - rebuild-sans-open
       - rebuild-sans-recipe
+      - check-sans-ink
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - name: Verify required CI results
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FONTS: ${{ needs.changes.outputs.fonts }}
+          SANS_QA: ${{ needs.changes.outputs.sans_qa }}
           SANS_RECIPE_RESULT: ${{ needs.rebuild-sans-recipe.result }}
+          SANS_INK_RESULT: ${{ needs.check-sans-ink.result }}
           SANS_OPEN_RESULT: ${{ needs.rebuild-sans-open.result }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
           MONO_RESULT: ${{ needs.rebuild-mono.result }}
           SHAPE_RESULT: ${{ needs.rebuild-shape.result }}
         run: |
+          test "$CHANGES_RESULT" = success
           test "$VALIDATE_RESULT" = success
-          test "$SANS_OPEN_RESULT" = success
+          # A job may only be skipped when the change does not concern it.
+          test "$FONTS" != true || test "$SANS_OPEN_RESULT" = success
+          test "$SANS_QA" != true || test "$SANS_RECIPE_RESULT" = success
+          test "$SANS_QA" != true || test "$SANS_INK_RESULT" = success
+          case "$SANS_OPEN_RESULT" in success|skipped) ;; *) exit 1 ;; esac
           case "$SANS_RECIPE_RESULT" in success|skipped) ;; *) exit 1 ;; esac
+          case "$SANS_INK_RESULT" in success|skipped) ;; *) exit 1 ;; esac
           case "$MONO_RESULT" in success|skipped) ;; *) exit 1 ;; esac
           case "$SHAPE_RESULT" in success|skipped) ;; *) exit 1 ;; esac
 
-  build:
-    name: Build release artifacts
-    if: github.event_name != 'pull_request'
-    needs: [validate, rebuild-sans-open, rebuild-sans-recipe]
+  rebuild-all:
+    name: Rebuild every family from source
+    if: github.event_name != 'pull_request' && needs.changes.outputs.fonts == 'true'
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            Makefile
-      - name: Set up Fontspector
-        uses: fonttools/setup-fontspector@main
+          cache-dependency-path: requirements.txt
+      - uses: fonttools/setup-fontspector@main
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Install build toolset
         run: |
           sudo apt-get update
           sudo apt-get install ttfautohint libcairo2-dev python3-cairo-dev pkg-config python3-dev
-      - name: Set artifact file name
-        run: echo "ZIP_NAME=${GITHUB_REPOSITORY#*/}-fonts" >> "$GITHUB_ENV"
       - name: Build fonts
         run: make build
       - name: Test built fonts
@@ -483,25 +555,38 @@ jobs:
           make check-mono-hmetrics
           make fontspector-release
           make check-language-shaping
-      - name: Generate proofs
-        run: make proof
-      - name: Set up test result site
-        run: |
-          cp scripts/index.html out/index.html
-          python3 scripts/add_site_footer.py out
-          python3 scripts/add_site_footer.py --check out
-      - name: Collect deployment assets
-        if: github.ref == 'refs/heads/main'
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: ./out
-      - name: Archive artifacts
+      - name: Archive rebuilt fonts
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ZIP_NAME }}
+          name: namche-fonts-rebuilt
           path: |
             fonts
             out
+
+  package:
+    name: Package release fonts
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-checks.txt
+      - name: Install packaging dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-checks.txt
+      - name: Package the committed fonts
+        run: |
+          make copy-npm-fonts PYTHON=python
+          make create-release-zip PYTHON=python
       - name: Archive npm release artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -509,31 +594,14 @@ jobs:
           path: |
             namche-fonts.zip
             packages/next/dist/fonts
-      - name: Archive Google Fonts submission packages
-        uses: actions/upload-artifact@v7
-        with:
-          name: namche-shadow-googlefonts-release-candidate
-          path: out/googlefonts
-  deploy:
-    name: Deploy results to GitHub Pages
-    if: github.ref == 'refs/heads/main'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
+          if-no-files-found: error
 
   release-npm:
     name: Release packages
-    needs: build
-    if: github.ref == 'refs/heads/main'
+    needs: [required, package]
+    # Jobs that a commit does not need are skipped; without !cancelled() GitHub
+    # would skip everything behind them as well.
+    if: ${{ !cancelled() && needs.required.result == 'success' && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -597,7 +665,7 @@ jobs:
     # Changesets creates release tags with GITHUB_TOKEN, which cannot trigger
     # another workflow run. Follow the publish result from the main run instead.
     needs: release-npm
-    if: needs.release-npm.outputs.published == 'true'
+    if: ${{ !cancelled() && needs.release-npm.result == 'success' && needs.release-npm.outputs.published == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: production
