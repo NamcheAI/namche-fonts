@@ -202,6 +202,18 @@ and builds. Historical evidence is not an active coverage declaration.
   silently leave a successful npm publish without its GitHub release or font
   ZIP. Preserve the v2 input names and the post-publish ZIP upload gate.
 
+## CI and releases
+
+- Pull requests rebuild and check what they change. `main` does not build
+  again: the ruleset only merges branches that are up to date and green, so
+  `package` ships the committed `fonts/` that the pull request tested. Never
+  weaken that ruleset (strict status checks) without restoring a build on main.
+- The weekly scheduled run (or a manual one) of `ci.yaml` rebuilds every family
+  from source. `pages.yaml` publishes the proof site and never blocks a release.
+- `scripts/run_tests.py` runs the unit tests in parallel. A new file that cannot
+  affect fonts belongs in the `light` list of the `changes` job; everything else
+  runs the full suite.
+
 ## Validation before a PR
 
 Run the checks relevant to the change, preferably all of these for a font

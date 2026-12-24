@@ -1,0 +1,70 @@
+name: Pages
+
+# The proof and QA site of the fonts on main. It does not hold up a release.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build proof site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - uses: fonttools/setup-fontspector@main
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install build toolset
+        run: |
+          sudo apt-get update
+          sudo apt-get install libcairo2-dev python3-cairo-dev pkg-config python3-dev
+          make venv
+      - name: Build the submission packages
+        run: make build-googlefonts
+      - name: Run font QA
+        run: |
+          make fontspector-release
+          make check-language-shaping
+      - name: Generate proofs
+        run: make proof-committed
+      - name: Assemble site
+        run: |
+          cp scripts/index.html out/index.html
+          python3 scripts/add_site_footer.py out
+          python3 scripts/add_site_footer.py --check out
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./out
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

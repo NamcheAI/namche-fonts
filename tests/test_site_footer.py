@@ -26,7 +26,7 @@ class SiteFooterTest(unittest.TestCase):
         self.assertIn(add_site_footer.MARKER, html)
 
     def test_workflow_adds_footer_to_pages_site(self) -> None:
-        workflow = (ROOT / ".github/workflows/ci.yaml").read_text()
+        workflow = (ROOT / ".github/workflows/pages.yaml").read_text()
         self.assertIn("python3 scripts/add_site_footer.py out", workflow)
         self.assertIn("python3 scripts/add_site_footer.py --check out", workflow)
 
